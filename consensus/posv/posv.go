@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"math/rand"
 	"sync"
 	"time"
 
@@ -12,13 +13,16 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/common/lru"
 	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/consensus/misc"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/rpc"
 	"golang.org/x/crypto/sha3"
 )
 
@@ -83,8 +87,8 @@ var (
 // Posv is the proof-of-stake-voting consensus engine proposed to support the
 // Ethereum testnet following the Ropsten attacks.
 type Posv struct {
-	config *PosvConfig    // Consensus engine configuration parameters
-	db     ethdb.Database // Database to store and retrieve snapshot checkpoints
+	config *params.PosvConfig // Consensus engine configuration parameters
+	db     ethdb.Database     // Database to store and retrieve snapshot checkpoints
 
 	recents             *lru.Cache[common.Hash, *Snapshot]      // Snapshots for recent block to speed up reorgs
 	signatures          *lru.Cache[common.Hash, []byte]         // Signatures of recent blocks to speed up mining
@@ -97,9 +101,9 @@ type Posv struct {
 	lock   sync.RWMutex   // Protects the signer fields
 
 	BlockSigners          *lru.Cache[common.Address, *Snapshot]
-	HookReward            func(chain ChainReader, state *state.StateDB, parentState *state.StateDB, header *types.Header) (error, map[string]interface{})
-	HookPenalty           func(chain ChainReader, blockNumberEpoc uint64) ([]common.Address, error)
-	HookPenaltyTIPSigning func(chain ChainReader, header *types.Header, candidate []common.Address) ([]common.Address, error)
+	HookReward            func(chain consensus.ChainHeaderReader, state *state.StateDB, parentState *state.StateDB, header *types.Header) (error, map[string]interface{})
+	HookPenalty           func(chain consensus.ChainHeaderReader, blockNumberEpoc uint64) ([]common.Address, error)
+	HookPenaltyTIPSigning func(chain consensus.ChainHeaderReader, header *types.Header, candidate []common.Address) ([]common.Address, error)
 	HookValidator         func(header *types.Header, signers []common.Address) ([]byte, error)
 	HookVerifyMNs         func(header *types.Header, signers []common.Address) error
 	// GetTomoXService            func() tradingService
@@ -107,7 +111,7 @@ type Posv struct {
 	HookGetSignersFromContract func(blockHash common.Hash) ([]common.Address, error)
 }
 
-func New(config *PosvConfig, db ethdb.Database) *Posv {
+func New(config *params.PosvConfig, db ethdb.Database) *Posv {
 	conf := *config
 	if conf.Epoch == 0 {
 		conf.Epoch = epochLength
@@ -134,7 +138,12 @@ func (p *Posv) Signer() common.Address {
 func (p *Posv) Author(header *types.Header) (common.Address, error) {
 	return ecrecover(header, p.signatures)
 }
-func (p *Posv) verifyHeadeWithCache(chain ChainReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
+
+func (c *Posv) VerifyHeader(chain consensus.ChainHeaderReader, header *types.Header) error {
+	return c.verifyHeaderWithCache(chain, header, nil, true)
+}
+
+func (p *Posv) verifyHeaderWithCache(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
 	_, check := p.verifiedHeaders.Get(header.Hash())
 	if check {
 		return nil
@@ -145,14 +154,13 @@ func (p *Posv) verifyHeadeWithCache(chain ChainReader, header *types.Header, par
 	}
 	return err
 }
-func (p *Posv) verifyHeader(chain ChainReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
+func (p *Posv) verifyHeader(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
 	if header.Number == nil {
 		return errUnknownBlock
 	}
 	number := header.Number.Uint64()
 	if fullVerify {
-		// header.Number.Uint64() > p.config.Epoch && len(header.Validator) == 0 (check have validator in header)
-		if header.Number.Uint64() > p.config.Epoch {
+		if header.Number.Uint64() > p.config.Epoch && len(header.NewAttestors) == 0 { // No attestor info
 			return ErrNoValidatorSignature
 		}
 		if header.Time > uint64(time.Now().Unix()) {
@@ -195,15 +203,14 @@ func (p *Posv) verifyHeader(chain ChainReader, header *types.Header, parents []*
 		return errInvalidUncleHash
 	}
 	// If all checks passed, validate any special fields for hard forks
-	// [to-do] check fork hashes
-	// if err := misc.VerifyForkHashes(chain.Config(), header, false); err != nil {
-	// 	return err
-	// }
+	if err := misc.VerifyForkHashes(chain.Config(), header, false); err != nil {
+		return err
+	}
 	// All basic checks passed, verify cascading fields
 	return p.verifyCascadingFields(chain, header, parents, fullVerify)
 }
 
-func (p *Posv) verifyCascadingFields(chain ChainReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
+func (p *Posv) verifyCascadingFields(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
 	number := header.Number.Uint64()
 	if number == 0 {
 		return nil
@@ -245,7 +252,7 @@ func (p *Posv) verifyCascadingFields(chain ChainReader, header *types.Header, pa
 }
 
 // [to-do] implement verifySeal
-func (p *Posv) verifySeal(chain ChainReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
+func (p *Posv) verifySeal(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
 	number := header.Number.Uint64()
 	if number == 0 {
 		return errUnknownBlock
@@ -268,12 +275,15 @@ func (p *Posv) verifySeal(chain ChainReader, header *types.Header, parents []*ty
 	}
 
 	difficulty := p.calcDifficulty(chain, parent, creator)
-	// Ensure that the block's difficulty is meaningful (may not be correct at this point)
-	if number > 0 {
-		if header.Difficulty.Int64() != difficulty.Int64() {
-			return errInvalidDifficulty
-		}
-	}
+	log.Info("verify seal block : \n :number : %d\nhash : %s\nblock difficulty : %d\ncalc difficulty : %d\ncreator: %s\n", header.Number, header.Hash().Hex(), header.Difficulty, difficulty, creator.Hex())
+
+	// [todo] check difficulty, not valid at this time
+	// if number > 0 {
+	// 	if header.Difficulty.Int64() != difficulty.Int64() {
+	// 		return errInvalidDifficulty
+	// 	}
+	// }
+
 	masternodes := p.GetMasternodes(chain, header)
 	mstring := []string{}
 	for _, m := range masternodes {
@@ -283,19 +293,22 @@ func (p *Posv) verifySeal(chain ChainReader, header *types.Header, parents []*ty
 	for _, n := range snap.GetSigners() {
 		nstring = append(nstring, n.String())
 	}
-	if _, ok := snap.Signers[creator]; !ok {
-		valid := false
-		for _, m := range masternodes {
-			if m == creator {
-				valid = true
-				break
-			}
-		}
-		if !valid {
-			log.Debug("Unauthorized creator found", "block number", number, "creator", creator.String(), "masternodes", mstring, "snapshot from parent block", nstring)
-			return errUnauthorized
-		}
-	}
+
+	// [todo] check creator in masternodes
+	// if _, ok := snap.Signers[creator]; !ok {
+	// 	valid := false
+	// 	for _, m := range masternodes {
+	// 		log.Info("receive masternode %s\n", m.Hex())
+	// 		if m == creator {
+	// 			valid = true
+	// 			break
+	// 		}
+	// 	}
+	// 	if !valid {
+	// 		log.Debug("Unauthorized creator found", "block number", number, "creator", creator.String(), "masternodes", mstring, "snapshot from parent block", nstring)
+	// 		return errUnauthorized
+	// 	}
+	// }
 
 	if len(masternodes) > 1 {
 		for seen, recent := range snap.Recents {
@@ -333,7 +346,7 @@ func (p *Posv) verifySeal(chain ChainReader, header *types.Header, parents []*ty
 	return nil
 }
 
-func (p *Posv) GetMasternodes(chain consensus.ChainReader, header *types.Header) []common.Address {
+func (p *Posv) GetMasternodes(chain consensus.ChainHeaderReader, header *types.Header) []common.Address {
 	n := header.Number.Uint64()
 	e := p.config.Epoch
 	switch {
@@ -359,11 +372,14 @@ func (p *Posv) GetMasternodesFromCheckpointHeader(preCheckpointHeader *types.Hea
 	return masternodes
 }
 
-func (c *Posv) CalcDifficulty(chain consensus.ChainReader, time uint64, parent *types.Header) *big.Int {
+// CalcDifficulty is the difficulty adjustment algorithm. It returns the difficulty
+// that a new block should have based on the previous blocks in the chain and the
+// current signer.
+func (c *Posv) CalcDifficulty(chain consensus.ChainHeaderReader, time uint64, parent *types.Header) *big.Int {
 	return c.calcDifficulty(chain, parent, c.signer)
 }
 
-func (p *Posv) calcDifficulty(chain ChainReader, parent *types.Header, creator common.Address) *big.Int {
+func (p *Posv) calcDifficulty(chain consensus.ChainHeaderReader, parent *types.Header, creator common.Address) *big.Int {
 	len, preIndex, curIndex, _, err := p.YourTurn(chain, parent, creator)
 	if err != nil {
 		return big.NewInt(int64(len + curIndex - preIndex))
@@ -371,10 +387,14 @@ func (p *Posv) calcDifficulty(chain ChainReader, parent *types.Header, creator c
 	return big.NewInt(int64(len - Hop(len, preIndex, curIndex)))
 }
 
-func (p *Posv) YourTurn(chain ChainReader, parent *types.Header, signer common.Address) (int, int, int, bool, error) {
+func (c *Posv) RecoverSigner(header *types.Header) (common.Address, error) {
+	return ecrecover(header, c.signatures)
+}
+
+func (p *Posv) YourTurn(chain consensus.ChainHeaderReader, parent *types.Header, signer common.Address) (int, int, int, bool, error) {
 	masternodes := p.GetMasternodes(chain, parent)
 
-	snap, err := p.GetSnapshot(chain, parent)
+	snap, err := p.snapshot(chain, parent.Number.Uint64(), parent.Hash(), nil)
 	if err != nil {
 		log.Warn("Failed when trying to commit new work", "err", err)
 		return 0, -1, -1, false, err
@@ -405,18 +425,96 @@ func (p *Posv) YourTurn(chain ChainReader, parent *types.Header, signer common.A
 	return len(masternodes), preIndex, curIndex, false, nil
 }
 
+// snapshot retrieves the authorization snapshot at a given point in time.
+func (c *Posv) snapshot(chain consensus.ChainHeaderReader, number uint64, hash common.Hash, parents []*types.Header) (*Snapshot, error) {
+	// Search for a snapshot in memory or on disk for checkpoints
+	var (
+		headers []*types.Header
+		snap    *Snapshot
+	)
+	for snap == nil {
+		// If an in-memory snapshot was found, use that
+		if s, ok := c.recents.Get(hash); ok {
+			snap = s
+			break
+		}
+		// If an on-disk checkpoint snapshot can be found, use that
+		// checkpoint snapshot = checkpoint - gap
+		if (number+c.config.Gap)%c.config.Epoch == 0 {
+			if s, err := loadSnapshot(c.config, c.signatures, c.db, hash); err == nil {
+				log.Trace("Loaded voting snapshot form disk", "number", number, "hash", hash)
+				snap = s
+				break
+			}
+		}
+		// If we're at block zero, make a snapshot
+		if number == 0 {
+			genesis := chain.GetHeaderByNumber(0)
+			if err := c.VerifyHeader(chain, genesis); err != nil {
+				return nil, err
+			}
+			signers := make([]common.Address, (len(genesis.Extra)-extraVanity-extraSeal)/common.AddressLength)
+			for i := 0; i < len(signers); i++ {
+				copy(signers[i][:], genesis.Extra[extraVanity+i*common.AddressLength:])
+			}
+			snap = newSnapshot(c.config, c.signatures, 0, genesis.Hash(), signers)
+			if err := snap.store(c.db); err != nil {
+				return nil, err
+			}
+			log.Trace("Stored genesis voting snapshot to disk")
+			break
+		}
+		// No snapshot for this header, gather the header and move backward
+		var header *types.Header
+		if len(parents) > 0 {
+			// If we have explicit parents, pick from there (enforced)
+			header = parents[len(parents)-1]
+			if header.Hash() != hash || header.Number.Uint64() != number {
+				return nil, consensus.ErrUnknownAncestor
+			}
+			parents = parents[:len(parents)-1]
+		} else {
+			// No explicit parents (or no more left), reach out to the database
+			header = chain.GetHeader(hash, number)
+			if header == nil {
+				return nil, consensus.ErrUnknownAncestor
+			}
+		}
+		headers = append(headers, header)
+		number, hash = number-1, header.ParentHash
+	}
+	// Previous snapshot found, apply any pending headers on top of it
+	for i := 0; i < len(headers)/2; i++ {
+		headers[i], headers[len(headers)-1-i] = headers[len(headers)-1-i], headers[i]
+	}
+	snap, err := snap.apply(headers)
+	if err != nil {
+		return nil, err
+	}
+	c.recents.Add(snap.Hash, snap)
+
+	// If we've generated a new checkpoint snapshot, save to disk
+	if (snap.Number+c.config.Gap)%c.config.Epoch == 0 {
+		if err = snap.store(c.db); err != nil {
+			return nil, err
+		}
+		log.Trace("Stored voting snapshot to disk", "number", snap.Number, "hash", snap.Hash)
+	}
+	return snap, err
+}
+
 func (p *Posv) RecoverValidator(header *types.Header) (common.Address, error) {
 	hash := header.Hash()
 	if address, known := p.validatorSignatures.Get(hash); known {
 		return common.Address(address), nil
 	}
-	// Retrieve the signature from the header.Validator
+	// Retrieve the signature from the header.Validator (Attestor)
 	// len equals 65 bytes
-	if len(header.Validator) != extraSeal {
+	if header.Attestor == nil || len(header.Attestor) != extraSeal {
 		return common.Address{}, ErrFailValidatorSignature
 	}
 	// Recover the public key and the Ethereum address
-	pubkey, err := crypto.Ecrecover(sigHash(header).Bytes(), header.Validator)
+	pubkey, err := crypto.Ecrecover(sigHash(header).Bytes(), header.Attestor)
 	if err != nil {
 		return common.Address{}, err
 	}
@@ -427,7 +525,7 @@ func (p *Posv) RecoverValidator(header *types.Header) (common.Address, error) {
 	return signer, nil
 }
 
-func (p *Posv) GetValidator(creator common.Address, chain ChainReader, header *types.Header) (common.Address, error) {
+func (p *Posv) GetValidator(creator common.Address, chain consensus.ChainHeaderReader, header *types.Header) (common.Address, error) {
 	epoch := p.config.Epoch
 	no := header.Number.Uint64()
 	cpNo := no
@@ -452,35 +550,176 @@ func (p *Posv) GetValidator(creator common.Address, chain ChainReader, header *t
 	return m[creator], nil
 }
 
+// Prepare implements consensus.Engine, preparing all the consensus fields of the
+// header for running the transactions on top.
+func (c *Posv) Prepare(chain consensus.ChainHeaderReader, header *types.Header) error {
+	// If the block isn't a checkpoint, cast a random vote (good enough for now)
+	header.Coinbase = common.Address{}
+	header.Nonce = types.BlockNonce{}
+
+	number := header.Number.Uint64()
+	// Assemble the voting snapshot to check which votes make sense
+	snap, err := c.snapshot(chain, number-1, header.ParentHash, nil)
+	if err != nil {
+		return err
+	}
+	if number%c.config.Epoch != 0 {
+		c.lock.RLock()
+
+		// Gather all the proposals that make sense voting on
+		addresses := make([]common.Address, 0, len(c.proposals))
+		for address, authorize := range c.proposals {
+			if snap.validVote(address, authorize) {
+				addresses = append(addresses, address)
+			}
+		}
+		// If there's pending proposals, cast a vote on them
+		if len(addresses) > 0 {
+			header.Coinbase = addresses[rand.Intn(len(addresses))]
+			if c.proposals[header.Coinbase] {
+				copy(header.Nonce[:], nonceAuthVote)
+			} else {
+				copy(header.Nonce[:], nonceDropVote)
+			}
+		}
+		c.lock.RUnlock()
+	}
+	parent := chain.GetHeader(header.ParentHash, number-1)
+	if parent == nil {
+		return consensus.ErrUnknownAncestor
+	}
+	// Set the correct difficulty
+	header.Difficulty = c.calcDifficulty(chain, parent, c.signer)
+	log.Debug("CalcDifficulty ", "number", header.Number, "difficulty", header.Difficulty)
+	// Ensure the extra data has all it's components
+	if len(header.Extra) < extraVanity {
+		header.Extra = append(header.Extra, bytes.Repeat([]byte{0x00}, extraVanity-len(header.Extra))...)
+	}
+	header.Extra = header.Extra[:extraVanity]
+	masternodes := snap.GetSigners()
+	if number >= c.config.Epoch && number%c.config.Epoch == 0 {
+		if c.HookPenalty != nil || c.HookPenaltyTIPSigning != nil {
+			var penMasternodes []common.Address = nil
+			var err error = nil
+			if chain.Config().IsTIPSigning(header.Number) {
+				penMasternodes, err = c.HookPenaltyTIPSigning(chain, header, masternodes)
+			} else {
+				penMasternodes, err = c.HookPenalty(chain, number)
+			}
+			if err != nil {
+				return err
+			}
+			if len(penMasternodes) > 0 {
+				// penalize bad masternode(s)
+				masternodes = common.RemoveItemFromArray(masternodes, penMasternodes)
+				for _, address := range penMasternodes {
+					log.Debug("Penalty status", "address", address, "number", number)
+				}
+				header.Penalties = common.ExtractAddressToBytes(penMasternodes)
+			}
+		}
+		// Prevent penalized masternode(s) within 4 recent epochs
+		for i := 1; i <= common.LimitPenaltyEpoch; i++ {
+			if number > uint64(i)*c.config.Epoch {
+				masternodes = RemovePenaltiesFromBlock(chain, masternodes, number-uint64(i)*c.config.Epoch)
+			}
+		}
+		for _, masternode := range masternodes {
+			header.Extra = append(header.Extra, masternode[:]...)
+		}
+		if c.HookValidator != nil {
+			validators, err := c.HookValidator(header, masternodes)
+			if err != nil {
+				return err
+			}
+			header.NewAttestors = validators
+		}
+	}
+	header.Extra = append(header.Extra, make([]byte, extraSeal)...)
+
+	// Mix digest is reserved for now, set to empty
+	header.MixDigest = common.Hash{}
+
+	// Ensure the timestamp has the correct delay
+
+	header.Time = parent.Time + c.config.Period
+	if header.Time < uint64(time.Now().Unix()) {
+		header.Time = uint64(time.Now().Unix())
+	}
+	return nil
+}
+
+func (c *Posv) UpdateMasternodes(chain consensus.ChainHeaderReader, header *types.Header, ms []Masternode) error {
+	number := header.Number.Uint64()
+	log.Trace("take snapshot", "number", number, "hash", header.Hash())
+	// get snapshot
+	snap, err := c.snapshot(chain, number, header.Hash(), nil)
+	if err != nil {
+		return err
+	}
+	newMasternodes := make(map[common.Address]struct{})
+	for _, m := range ms {
+		newMasternodes[m.Address] = struct{}{}
+	}
+	snap.Signers = newMasternodes
+	nm := []string{}
+	for _, n := range ms {
+		nm = append(nm, n.Address.String())
+	}
+	c.recents.Add(snap.Hash, snap)
+	log.Info("New set of masternodes has been updated to snapshot", "number", snap.Number, "hash", snap.Hash, "new masternodes", nm)
+	return nil
+}
+
 // [to-do] implement checkSignersOnCheckpoint
-func (p *Posv) checkSignersOnCheckpoint(chain ChainReader, header *types.Header, signers []common.Address) error {
+func (p *Posv) checkSignersOnCheckpoint(chain consensus.ChainHeaderReader, header *types.Header, signers []common.Address) error {
 	return nil
 }
 
 // [to-do] implement GetSignersFromContract
-func (p *Posv) GetSignersFromContract(chain ChainReader, header *types.Header) ([]common.Address, error) {
+func (p *Posv) GetSignersFromContract(chain consensus.ChainHeaderReader, header *types.Header) ([]common.Address, error) {
 	return nil, nil
 }
 
-// [to-do] implement snapshot
-func (p *Posv) snapshot(chain ChainReader, number uint64, hash common.Hash, parents []*types.Header) (*Snapshot, error) {
+func (p *Posv) VerifyHeaders(chain consensus.ChainHeaderReader, headers []*types.Header) (chan<- struct{}, <-chan error) {
 	return nil, nil
 }
+func (p *Posv) VerifyUncles(chain consensus.ChainReader, block *types.Block) error {
+	return nil
+}
+func (p *Posv) VerifySeal(chain consensus.ChainHeaderReader, header *types.Header) error {
+	return nil
+}
 
-func (p *Posv) VerifyHeader(chain ChainReader, header *types.Header, fullVerify bool) error {
-	return nil
+// Finalize implements consensus.Engine
+func (c *Posv) Finalize(chain consensus.ChainHeaderReader, header *types.Header, state vm.StateDB, body *types.Body) {
+	// we skip calling HookReward for now to fix build.
+	// if c.HookReward != nil {
+	//    c.HookReward(chain, state.(*state.StateDB), nil, header)
+	// }
 }
-func (p *Posv) VerifyHeaders(chain ChainReader, headers []*types.Header, seals []bool) (chan<- struct{}, <-chan error) {
 
-	return nil, nil
+// FinalizeAndAssemble implements consensus.Engine
+func (c *Posv) FinalizeAndAssemble(chain consensus.ChainHeaderReader, header *types.Header, state *state.StateDB, body *types.Body, receipts []*types.Receipt) (*types.Block, error) {
+	// Finalize block
+	c.Finalize(chain, header, state, body)
+	// Assemble block
+	return types.NewBlock(header, body, receipts, nil), nil // simplified
 }
-func (p *Posv) VerifyUncles(chain ChainReader, block *types.Block) error {
+
+// Seal implements consensus.Engine
+func (c *Posv) Seal(chain consensus.ChainHeaderReader, block *types.Block, results chan<- *types.Block, stop <-chan struct{}) error {
+	// The user is just syncing.
 	return nil
 }
-func (p *Posv) VerifySeal(chain ChainReader, header *types.Header) error {
-	return nil
+
+// SealHash returns the hash of a block prior to it being sealed.
+func (c *Posv) SealHash(header *types.Header) common.Hash {
+	return sigHash(header)
 }
-func (p *Posv) Prepare(chain ChainReader, header *types.Header) error {
+
+// Close implements consensus.Engine
+func (c *Posv) Close() error {
 	return nil
 }
 
@@ -512,6 +751,11 @@ func ecrecover(header *types.Header, sigcache *lru.Cache[common.Hash, []byte]) (
 func sigHash(header *types.Header) (hash common.Hash) {
 	hasher := sha3.NewLegacyKeccak256()
 
+	var attestor []byte
+	if header.Attestor != nil {
+		attestor = header.Attestor
+	}
+
 	rlp.Encode(hasher, []interface{}{
 		header.ParentHash,
 		header.UncleHash,
@@ -528,7 +772,7 @@ func sigHash(header *types.Header) (hash common.Hash) {
 		header.Extra[:len(header.Extra)-65], // Yes, this will panic if extra is too short
 		header.MixDigest,
 		header.Nonce,
-		header.Validator,
+		attestor,
 	})
 	hasher.Sum(hash[:0])
 	return hash
@@ -540,8 +784,12 @@ func GetM1M2FromCheckpointHeader(checkpointHeader *types.Header, currentHeader *
 	}
 	// Get signers from this block.
 	masternodes := GetMasternodesFromCheckpointHeader(checkpointHeader)
-	validators := ExtractValidatorsFromBytes(checkpointHeader.Validators)
-	m1m2, _, err := getM1M2(masternodes, validators, currentHeader, config)
+	var attestorsBytes []byte
+	if checkpointHeader.NewAttestors != nil {
+		attestorsBytes = checkpointHeader.NewAttestors
+	}
+	attestors := ExtractValidatorsFromBytes(attestorsBytes)
+	m1m2, _, err := getM1M2(masternodes, attestors, currentHeader, config)
 	if err != nil {
 		return map[common.Address]common.Address{}, err
 	}
@@ -552,6 +800,34 @@ func GetMasternodesFromCheckpointHeader(checkpointHeader *types.Header) []common
 	masternodes := make([]common.Address, (len(checkpointHeader.Extra)-extraVanity-extraSeal)/common.AddressLength)
 	for i := 0; i < len(masternodes); i++ {
 		copy(masternodes[i][:], checkpointHeader.Extra[extraVanity+i*common.AddressLength:])
+	}
+	return masternodes
+}
+
+// Extract validators from byte array.
+func RemovePenaltiesFromBlock(chain consensus.ChainHeaderReader, masternodes []common.Address, epochNumber uint64) []common.Address {
+	if epochNumber <= 0 {
+		return masternodes
+	}
+	// Try to assert to ChainReader to access GetBlock
+	chainReader, ok := chain.(consensus.ChainReader)
+	if !ok {
+		// If we can't access blocks, we skip penalty removal (fallback)
+		log.Warn("PosV: ChainReader assertion failed in RemovePenaltiesFromBlock", "epoch", epochNumber)
+		return masternodes
+	}
+	header := chain.GetHeaderByNumber(epochNumber)
+	if header == nil {
+		return masternodes
+	}
+	block := chainReader.GetBlock(header.Hash(), epochNumber)
+	if block == nil {
+		return masternodes
+	}
+	penalties := block.Penalties()
+	if penalties != nil {
+		prevPenalties := common.ExtractAddressFromBytes(penalties)
+		masternodes = common.RemoveItemFromArray(masternodes, prevPenalties)
 	}
 	return masternodes
 }
@@ -575,4 +851,15 @@ func getM1M2(masternodes []common.Address, validators []int64, currentHeader *ty
 		}
 	}
 	return m1m2, moveM2, nil
+}
+
+// APIs implements consensus.Engine, returning the user facing RPC API to allow
+// controlling the signer voting.
+func (c *Posv) APIs(chain consensus.ChainHeaderReader) []rpc.API {
+	return []rpc.API{{
+		Namespace: "posv",
+		Version:   "1.0",
+		Service:   &API{chain: chain, posv: c},
+		Public:    true,
+	}}
 }

@@ -69,6 +69,11 @@ type ExecutionWitness struct {
 }
 
 //go:generate go run github.com/fjl/gencodec -type Header -field-override headerMarshaling -out gen_header_json.go
+//
+// Viction Note: We disabled rlpgen for Header because Viction uses a non-standard, conditional RLP format
+// (Posv boolean flag, mixed AuRa/MixDigest fields) that cannot be auto-generated.
+// See header_rlp.go for the manual EncodeRLP/DecodeRLP implementation.
+//
 //go:generate go run ../../rlp/rlpgen -type Header -out gen_header_rlp.go
 
 // Header represents a block header in the Ethereum blockchain.
@@ -88,6 +93,16 @@ type Header struct {
 	Extra       []byte         `json:"extraData"        gencodec:"required"`
 	MixDigest   common.Hash    `json:"mixHash"`
 	Nonce       BlockNonce     `json:"nonce"`
+	// AuRa extensions
+	AuRaStep uint64 `json:"auraStep,omitempty"`
+	AuRaSeal []byte `json:"auraSeal,omitempty"`
+
+	// PoSV
+	Posv bool `json:"-"` // Not in JSON, handled by RLP boolean flag logic, Or just logic.
+
+	NewAttestors []byte `json:"newAttestors,omitempty"`
+	Attestor     []byte `json:"attestor,omitempty"`
+	Penalties    []byte `json:"penalties,omitempty"`
 
 	// BaseFee was added by EIP-1559 and is ignored in legacy headers.
 	BaseFee *big.Int `json:"baseFeePerGas" rlp:"optional"`
@@ -106,13 +121,6 @@ type Header struct {
 
 	// RequestsHash was added by EIP-7685 and is ignored in legacy headers.
 	RequestsHash *common.Hash `json:"requestsHash" rlp:"optional"`
-
-	// Validator signature for double validation in Posv consensus.
-	Validator []byte `json:"validator" rlp:"optional"`
-
-	// Validators list for checkpoint blocks in Posv consensus.
-	// Stores validator indices as 4-byte integers (M2ByteLength = 4).
-	Validators []byte `json:"validators" rlp:"optional"`
 }
 
 // field type overrides for gencodec
@@ -127,9 +135,9 @@ type headerMarshaling struct {
 	Hash          common.Hash `json:"hash"` // adds call to Hash() in MarshalJSON
 	BlobGasUsed   *hexutil.Uint64
 	ExcessBlobGas *hexutil.Uint64
-	Validator     hexutil.Bytes // Posv
-	Validators    hexutil.Bytes // Posv
-
+	NewAttestors  hexutil.Bytes
+	Attestor      hexutil.Bytes
+	Penalties     hexutil.Bytes
 }
 
 // Hash returns the block hash of the header, which is simply the keccak256 hash of its
@@ -339,6 +347,18 @@ func CopyHeader(h *Header) *Header {
 		cpy.RequestsHash = new(common.Hash)
 		*cpy.RequestsHash = *h.RequestsHash
 	}
+	if h.Attestor != nil {
+		cpy.Attestor = make([]byte, len(h.Attestor))
+		copy(cpy.Attestor, h.Attestor)
+	}
+	if h.NewAttestors != nil {
+		cpy.NewAttestors = make([]byte, len(h.NewAttestors))
+		copy(cpy.NewAttestors, h.NewAttestors)
+	}
+	if h.Penalties != nil {
+		cpy.Penalties = make([]byte, len(h.Penalties))
+		copy(cpy.Penalties, h.Penalties)
+	}
 	return &cpy
 }
 
@@ -410,6 +430,7 @@ func (b *Block) TxHash() common.Hash      { return b.header.TxHash }
 func (b *Block) ReceiptHash() common.Hash { return b.header.ReceiptHash }
 func (b *Block) UncleHash() common.Hash   { return b.header.UncleHash }
 func (b *Block) Extra() []byte            { return common.CopyBytes(b.header.Extra) }
+func (b *Block) Penalties() []byte        { return common.CopyBytes(b.header.Penalties) }
 
 func (b *Block) BaseFee() *big.Int {
 	if b.header.BaseFee == nil {
